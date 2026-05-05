@@ -3021,8 +3021,10 @@ counters.forEach(c => counterObserver.observe(c));
 
 // ===== NOTES =====
 (function () {
-    const STORAGE_KEY = 'notes-data';
+    const API = '/api/notes';
+    const CACHE_KEY = 'notes-cache';
     const MODE_KEY = 'notes-mode';
+    const POLL_MS = 5000;
     const toggleBtn = document.getElementById('notesToggle');
     const addBtn = document.getElementById('notesAdd');
     const layer = document.getElementById('notesLayer');
@@ -3030,15 +3032,86 @@ counters.forEach(c => counterObserver.observe(c));
 
     let notes = [];
     let placing = false;
+    let saveTimer = null;
+    let saveInFlight = false;
+    let pendingSave = false;
 
-    function load() {
+    function readCache() {
         try {
-            const raw = localStorage.getItem(STORAGE_KEY);
-            notes = raw ? JSON.parse(raw) : [];
-        } catch (e) { notes = []; }
+            const raw = localStorage.getItem(CACHE_KEY);
+            return raw ? JSON.parse(raw) : [];
+        } catch (e) { return []; }
     }
-    function save() {
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(notes)); } catch (e) {}
+    function writeCache() {
+        try { localStorage.setItem(CACHE_KEY, JSON.stringify(notes)); } catch (e) {}
+    }
+
+    async function pushNow() {
+        if (saveInFlight) { pendingSave = true; return; }
+        saveInFlight = true;
+        try {
+            const res = await fetch(API, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ notes })
+            });
+            if (res.ok) {
+                const data = await res.json();
+                if (Array.isArray(data.notes)) writeCache();
+            }
+        } catch (e) {
+            console.warn('Notes sync failed (will retry on next change)', e);
+        } finally {
+            saveInFlight = false;
+            if (pendingSave) {
+                pendingSave = false;
+                pushNow();
+            }
+        }
+    }
+
+    function save(immediate) {
+        writeCache();
+        clearTimeout(saveTimer);
+        if (immediate) {
+            pushNow();
+        } else {
+            saveTimer = setTimeout(pushNow, 400);
+        }
+    }
+
+    function sameContent(a, b) {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            const x = a[i], y = b[i];
+            if (x.id !== y.id || x.x !== y.x || x.y !== y.y || x.text !== y.text) return false;
+        }
+        return true;
+    }
+
+    function isAnyNoteFocused() {
+        const a = document.activeElement;
+        return !!(a && a.classList && a.classList.contains('note-text'));
+    }
+
+    function rerenderAll() {
+        layer.innerHTML = '';
+        notes.forEach(render);
+    }
+
+    async function refreshFromServer() {
+        if (isAnyNoteFocused()) return;
+        if (saveInFlight || pendingSave || saveTimer) return;
+        try {
+            const res = await fetch(API, { cache: 'no-store' });
+            if (!res.ok) return;
+            const data = await res.json();
+            const fresh = Array.isArray(data.notes) ? data.notes : [];
+            if (sameContent(fresh, notes)) return;
+            notes = fresh;
+            writeCache();
+            rerenderAll();
+        } catch (e) { /* offline — оставляем кэш */ }
     }
 
     function render(note) {
@@ -3063,19 +3136,14 @@ counters.forEach(c => counterObserver.observe(c));
         text.spellcheck = false;
         text.textContent = note.text || '';
 
-        let saveTimer;
         text.addEventListener('input', () => {
             const target = notes.find(n => n.id === note.id);
             if (target) {
                 target.text = text.textContent;
-                clearTimeout(saveTimer);
-                saveTimer = setTimeout(save, 400);
+                save();
             }
         });
-        text.addEventListener('blur', () => {
-            clearTimeout(saveTimer);
-            save();
-        });
+        text.addEventListener('blur', () => save(true));
         text.addEventListener('click', (e) => e.stopPropagation());
         text.addEventListener('mousedown', (e) => e.stopPropagation());
 
@@ -3093,14 +3161,14 @@ counters.forEach(c => counterObserver.observe(c));
             text: ''
         };
         notes.push(note);
-        save();
+        save(true);
         const el = render(note);
         setTimeout(() => el.querySelector('.note-text').focus(), 60);
     }
 
     function removeNote(id) {
         notes = notes.filter(n => n.id !== id);
-        save();
+        save(true);
         const el = layer.querySelector('.note[data-id="' + id + '"]');
         if (!el) return;
         el.style.transition = 'opacity 0.22s ease, transform 0.22s ease';
@@ -3123,10 +3191,17 @@ counters.forEach(c => counterObserver.observe(c));
         if (!on) cancelPlacing();
     }
 
-    // Init
-    load();
+    // Init: render cached notes immediately for instant paint, then reconcile with server
+    notes = readCache();
     notes.forEach(render);
     setMode(localStorage.getItem(MODE_KEY) === '1');
+    refreshFromServer();
+
+    // Poll for changes from other devices
+    setInterval(refreshFromServer, POLL_MS);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshFromServer();
+    });
 
     toggleBtn.addEventListener('click', () => {
         setMode(!document.body.classList.contains('notes-mode-on'));
